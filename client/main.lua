@@ -168,11 +168,18 @@ local function registerStashTarget()
     end
 end
 
+---@return boolean?
+local function isDrivingJobVehicle()
+    local plate = cache.seat == -1 and qbx.getVehiclePlate(cache.vehicle)
+    return plate and plate:match('^MECH%d%d%d%d$') ~= nil
+end
+
+local garageZone
+
 local function registerGarageZone()
     local coords = sharedConfig.locations.vehicle
-    local veh = cache.vehicle
 
-    lib.zones.box({
+    garageZone = lib.zones.box({
         coords = coords.xyz,
         size = vec3(15, 5, 6),
         rotation = 340.0,
@@ -180,10 +187,10 @@ local function registerGarageZone()
         inside = function()
             if QBX.PlayerData.job.onduty and QBX.PlayerData.job.type == 'mechanic' then
                 if IsControlJustPressed(0, 38) then
-                    if veh then
-                        DeleteVehicle(veh)
+                    if isDrivingJobVehicle() then
+                        qbx.deleteVehicle(cache.vehicle)
                         lib.hideTextUI()
-                    else
+                    elseif not cache.vehicle then
                         lib.showContext('mechanicVehicles')
                         lib.hideTextUI()
                     end
@@ -193,10 +200,9 @@ local function registerGarageZone()
         end,
         onEnter = function()
             if QBX.PlayerData.job.onduty and QBX.PlayerData.job.type == 'mechanic' then
-                local inVehicle = cache.vehicle
-                if inVehicle then
+                if isDrivingJobVehicle() then
                     lib.showTextUI(locale('labels.h_vehicle'), {position = 'right-center'})
-                else
+                elseif not cache.vehicle then
                     lib.showTextUI(locale('labels.g_vehicle'), {position = 'right-center'})
                 end
             end
@@ -208,6 +214,20 @@ local function registerGarageZone()
 end
 
 local closestPlate = nil
+
+---@return integer?
+local function getAttachedVehicle()
+    local netId = sharedConfig.plates[closestPlate].AttachedVehicle
+    return netId and NetworkDoesEntityExistWithNetworkId(netId) and NetToVeh(netId) or nil
+end
+
+local function loadVehicleStatus()
+    local veh = getAttachedVehicle()
+    local plate = veh and qbx.getVehiclePlate(veh)
+    if not plate or VehicleStatus[plate] then return end
+
+    TriggerServerEvent('vehiclemod:server:setupVehicleStatus', plate, GetVehicleEngineHealth(veh), GetVehicleBodyHealth(veh))
+end
 
 local function destroyVehiclePlateZone(id)
     if not plateZones[id] then
@@ -221,7 +241,6 @@ end
 local function registerVehiclePlateZone(id, plate)
     local coords = plate.coords
     local boxData = plate.boxData
-    closestPlate = id
 
     local plateZone = lib.zones.box({
         coords = coords.xyz,
@@ -229,30 +248,28 @@ local function registerVehiclePlateZone(id, plate)
         rotation = boxData.heading,
         debug = boxData.debugPoly,
         inside = function()
-            if QBX.PlayerData.job.onduty then
+            if QBX.PlayerData.job?.onduty and QBX.PlayerData.job.type == 'mechanic' then
                 local veh = cache.vehicle
                 if plate.AttachedVehicle then
                     if IsControlJustPressed(0, 38) then
                         lib.hideTextUI()
+                        closestPlate = id
+                        loadVehicleStatus()
                         lib.showContext('lift')
                     end
                 elseif IsControlJustPressed(0, 38) and veh then
                     DoScreenFadeOut(150)
                     Wait(150)
-                    plate.AttachedVehicle = veh
-                    SetEntityCoords(veh, coords.x, coords.y, coords.z, false, false, false, false)
-                    SetEntityHeading(veh, coords.w)
-                    FreezeEntityPosition(veh, true)
+                    TriggerServerEvent('qb-vehicletuning:server:SetAttachedVehicle', id, true)
                     Wait(500)
                     DoScreenFadeIn(150)
-                    TriggerServerEvent('qb-vehicletuning:server:SetAttachedVehicle', id, veh)
-                    destroyVehiclePlateZone(plate)
+                    destroyVehiclePlateZone(id)
                     registerVehiclePlateZone(id, plate)
                 end
             end
         end,
         onEnter = function()
-            if not QBX.PlayerData.job.onduty then
+            if not QBX.PlayerData.job?.onduty or QBX.PlayerData.job.type ~= 'mechanic' then
                 return
             end
 
@@ -268,6 +285,11 @@ local function registerVehiclePlateZone(id, plate)
     })
 
     plateZones[id] = plateZone
+end
+
+local function resetClosestVehiclePlate()
+    destroyVehiclePlateZone(closestPlate)
+    registerVehiclePlateZone(closestPlate, sharedConfig.plates[closestPlate])
 end
 
 local function setVehiclePlateZones()
@@ -301,35 +323,40 @@ local function sendStatusMessage(statusList)
 end
 
 local function detachVehicle()
+    local plate = sharedConfig.plates[closestPlate]
+    local veh = getAttachedVehicle()
     DoScreenFadeOut(150)
     Wait(150)
-    local plate = sharedConfig.plates[closestPlate]
-    FreezeEntityPosition(plate.AttachedVehicle, false)
-    SetEntityCoords(plate.AttachedVehicle, plate.coords.x, plate.coords.y, plate.coords.z, false, false, false, false)
-    SetEntityHeading(plate.AttachedVehicle, plate.coords.w)
-    TaskWarpPedIntoVehicle(cache.ped, plate.AttachedVehicle, -1)
-    Wait(500)
-    DoScreenFadeIn(250)
-
-    plate.AttachedVehicle = nil
     TriggerServerEvent('qb-vehicletuning:server:SetAttachedVehicle', closestPlate, false)
+    Wait(250)
+    if veh and #(GetEntityCoords(veh) - plate.coords.xyz) < 5.0 then
+        TaskWarpPedIntoVehicle(cache.ped, veh, -1)
+    end
+    Wait(250)
+    DoScreenFadeIn(250)
 
     destroyVehiclePlateZone(closestPlate)
     registerVehiclePlateZone(closestPlate, plate)
 end
 
 local function checkStatus()
-    local plate = qbx.getVehiclePlate(sharedConfig.plates[closestPlate].AttachedVehicle)
-    sendStatusMessage(VehicleStatus[plate])
+    resetClosestVehiclePlate()
+    local veh = getAttachedVehicle()
+    if not veh then return end
+
+    sendStatusMessage(VehicleStatus[qbx.getVehiclePlate(veh)])
+end
+
+local function notifyMissingItems(part)
+    local cost = sharedConfig.repairCostAmount[part]
+    exports.qbx_core:Notify(locale('notifications.not_enough', exports.ox_inventory:Items()[cost.item].label, cost.costs), 'error')
 end
 
 local function repairPart(part)
-    local hasEnough = lib.callback.await('qbx_mechanicjob:server:checkForItems', false, part)
-    if not hasEnough then
-        local itemName = sharedConfig.repairCostAmount[part].item
-        local amountRequired = sharedConfig.repairCostAmount[part].costs
-        return exports.qbx_core:Notify(locale('notifications.not_enough', exports.ox_inventory:Items()[itemName].label, amountRequired), 'error')
-    end
+    local veh, plateId = getAttachedVehicle(), closestPlate
+    if not veh then return end
+
+    if not lib.callback.await('qbx_mechanicjob:server:checkForItems', false, part) then return notifyMissingItems(part) end
 
     exports.scully_emotemenu:playEmoteByCommand('mechanic')
     if lib.progressBar({
@@ -342,26 +369,14 @@ local function repairPart(part)
             combat = true,
             mouse = false,
         }
-    }) then
+    }) and getAttachedVehicle() == veh then
         exports.scully_emotemenu:cancelEmote()
-        local veh = sharedConfig.plates[closestPlate].AttachedVehicle
-        local plate = qbx.getVehiclePlate(veh)
-        if part == "engine" then
-            SetVehicleEngineHealth(veh, sharedConfig.maxStatusValues[part])
-            TriggerServerEvent("vehiclemod:server:updatePart", plate, "engine", sharedConfig.maxStatusValues[part])
-        elseif part == "body" then
-            local enhealth = GetVehicleEngineHealth(veh)
-            local realFuel = GetVehicleFuelLevel(veh)
-            SetVehicleBodyHealth(veh, sharedConfig.maxStatusValues[part])
-            TriggerServerEvent("vehiclemod:server:updatePart", plate, "body", sharedConfig.maxStatusValues[part])
-            SetVehicleFixed(veh)
-            SetVehicleEngineHealth(veh, enhealth)
-            if GetVehicleFuelLevel(veh) ~= realFuel then
-                SetVehicleFuelLevel(veh, realFuel)
-            end
-        else
-            TriggerServerEvent("vehiclemod:server:updatePart", plate, part, sharedConfig.maxStatusValues[part])
+        if not lib.callback.await('qbx_mechanicjob:server:takeItems', false, part) then return notifyMissingItems(part) end
+
+        if part == "engine" or part == "body" then
+            TriggerServerEvent('qbx_mechanicjob:server:repairVehicle', plateId, part)
         end
+        TriggerServerEvent("vehiclemod:server:updatePart", qbx.getVehiclePlate(veh), part, sharedConfig.maxStatusValues[part])
         exports.qbx_core:Notify(locale('notifications.partrep', config.partLabels[part]))
         Wait(250)
         OpenVehicleStatusMenu()
@@ -380,6 +395,7 @@ local function openPartMenu(data)
             description = locale('parts_menu.repair_op', exports.ox_inventory:Items()[sharedConfig.repairCostAmount[part].item].label, sharedConfig.repairCostAmount[part].costs),
             onSelect = function()
                 repairPart(part)
+                if not lib.getOpenContextMenu() then resetClosestVehiclePlate() end
             end,
         },
     }
@@ -389,14 +405,16 @@ local function openPartMenu(data)
         title = locale('parts_menu.menu_header'),
         options = options,
         menu = 'vehicleStatus',
+        onExit = resetClosestVehiclePlate,
     })
 
     lib.showContext('part')
 end
 
 function OpenVehicleStatusMenu()
-    local plate = qbx.getVehiclePlate(sharedConfig.plates[closestPlate].AttachedVehicle)
-    if not VehicleStatus[plate] then return end
+    local veh = getAttachedVehicle()
+    local plate = veh and qbx.getVehiclePlate(veh)
+    if not VehicleStatus[plate] then return resetClosestVehiclePlate() end
 
     local options = {}
 
@@ -435,18 +453,16 @@ function OpenVehicleStatusMenu()
         id = 'vehicleStatus',
         title = locale('labels.status'),
         options = options,
+        onExit = resetClosestVehiclePlate,
     })
 
     lib.showContext('vehicleStatus')
 end
 
-local function resetClosestVehiclePlate()
-    destroyVehiclePlateZone(closestPlate)
-    registerVehiclePlateZone(closestPlate, sharedConfig.plates[closestPlate])
-end
-
 local function spawnListVehicle(model)
-    local netId = lib.callback.await('qbx_mechanicjob:server:spawnVehicle', false, model, sharedConfig.locations.vehicle, true)
+    local netId = lib.callback.await('qbx_mechanicjob:server:spawnVehicle', false, model)
+    if not netId then return end
+
     local timeout = 100
     while not NetworkDoesEntityExistWithNetworkId(netId) and timeout > 0 do
         Wait(10)
@@ -474,51 +490,42 @@ local function createBlip()
     EndTextCommandSetBlipName(blip)
 end
 
+local isSetUp = false
+
+local function setUp()
+    if not isSetUp then
+        isSetUp = true
+        createBlip()
+        registerGarageZone()
+        setVehiclePlateZones()
+    end
+
+    registerDutyTarget()
+    registerStashTarget()
+    if QBX.PlayerData.job.onduty and QBX.PlayerData.job.type == 'mechanic' then
+        TriggerServerEvent("QBCore:ToggleDuty")
+    end
+
+    lib.callback('qb-vehicletuning:server:GetAttachedVehicle', false, function(plates)
+        for k, v in pairs(plates) do
+            sharedConfig.plates[k].AttachedVehicle = v.AttachedVehicle
+        end
+    end)
+
+    lib.callback('qb-vehicletuning:server:GetDrivingDistances', false, function(retval)
+        DrivingDistance = retval
+    end)
+end
+
 -- Events
 
 AddEventHandler('onResourceStart', function(resource)
-    if resource ~= GetCurrentResourceName() then return end
+    if resource ~= GetCurrentResourceName() or not LocalPlayer.state.isLoggedIn then return end
 
-    createBlip()
-    registerGarageZone()
-    registerDutyTarget()
-    registerStashTarget()
-    setVehiclePlateZones()
-    if QBX.PlayerData.job.onduty and QBX.PlayerData.job.type == 'mechanic' then
-        TriggerServerEvent("QBCore:ToggleDuty")
-    end
-
-    lib.callback('qb-vehicletuning:server:GetAttachedVehicle', false, function(plates)
-        for k, v in pairs(plates) do
-            sharedConfig.plates[k].AttachedVehicle = v.AttachedVehicle
-        end
-    end)
-
-    lib.callback('qb-vehicletuning:server:GetDrivingDistances', false, function(retval)
-        DrivingDistance = retval
-    end)
+    setUp()
 end)
 
-AddEventHandler('QBCore:Client:OnPlayerLoaded', function()
-    createBlip()
-    registerGarageZone()
-    registerDutyTarget()
-    registerStashTarget()
-    setVehiclePlateZones()
-    if QBX.PlayerData.job.onduty and QBX.PlayerData.job.type == 'mechanic' then
-        TriggerServerEvent("QBCore:ToggleDuty")
-    end
-
-    lib.callback('qb-vehicletuning:server:GetAttachedVehicle', false, function(plates)
-        for k, v in pairs(plates) do
-            sharedConfig.plates[k].AttachedVehicle = v.AttachedVehicle
-        end
-    end)
-
-    lib.callback('qb-vehicletuning:server:GetDrivingDistances', false, function(retval)
-        DrivingDistance = retval
-    end)
-end)
+AddEventHandler('QBCore:Client:OnPlayerLoaded', setUp)
 
 local function updateJobActions()
     deleteTarget(dutyTargetBoxId)
@@ -538,8 +545,32 @@ RegisterNetEvent('QBCore:Client:OnJobUpdate', updateJobActions)
 
 RegisterNetEvent('QBCore:Client:SetDuty', updateJobActions)
 
-RegisterNetEvent('qb-vehicletuning:client:SetAttachedVehicle', function(veh, key)
-    sharedConfig.plates[key].AttachedVehicle = veh
+RegisterNetEvent('qb-vehicletuning:client:SetAttachedVehicle', function(netId, key)
+    sharedConfig.plates[key].AttachedVehicle = netId
+
+    local zone, job = plateZones[key], QBX.PlayerData.job
+    if zone and job?.onduty and job.type == 'mechanic' and zone:contains(GetEntityCoords(cache.ped)) then
+        lib.hideTextUI()
+        zone:onEnter()
+    end
+end)
+
+RegisterNetEvent('qbx_mechanicjob:client:repairVehicle', function(netId, part)
+    if not NetworkDoesEntityExistWithNetworkId(netId) then return end
+
+    local veh = NetToVeh(netId)
+    if part == "engine" then
+        SetVehicleEngineHealth(veh, sharedConfig.maxStatusValues[part])
+    elseif part == "body" then
+        local enhealth = GetVehicleEngineHealth(veh)
+        local realFuel = GetVehicleFuelLevel(veh)
+        SetVehicleBodyHealth(veh, sharedConfig.maxStatusValues[part])
+        SetVehicleFixed(veh)
+        SetVehicleEngineHealth(veh, enhealth)
+        if GetVehicleFuelLevel(veh) ~= realFuel then
+            SetVehicleFuelLevel(veh, realFuel)
+        end
+    end
 end)
 
 RegisterNetEvent('vehiclemod:client:setVehicleStatus', function(plate, status)
@@ -555,6 +586,7 @@ RegisterNetEvent('vehiclemod:client:fixEverything', function()
 
     if IsThisModelABicycle(GetEntityModel(veh)) or cache.seat ~= -1 then
         exports.qbx_core:Notify(locale('notifications.wrong_seat'), "error")
+        return
     end
 
     local plate = qbx.getVehiclePlate(veh)
@@ -633,6 +665,9 @@ local function registerVehicleListMenu()
         id = 'mechanicVehicles',
         title = locale('labels.vehicle_list'),
         options = options,
+        onExit = function()
+            if QBX.PlayerData.job and garageZone and garageZone:contains(GetEntityCoords(cache.ped)) then garageZone:onEnter() end
+        end,
     })
 end
 
